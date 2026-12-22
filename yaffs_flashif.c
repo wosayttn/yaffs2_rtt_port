@@ -1,10 +1,18 @@
+#include <rtthread.h>
+#include <drivers/mtd_nand.h>
 #include "yaffs/direct/yaffs_flashif2.h"
+
+#ifndef rt_weak
+#define rt_weak RT_WEAK
+#endif
 
 static int write_chunk(struct yaffs_dev *dev, int nand_chunk,
                        const u8 *data, int data_len,
                        const u8 *oob, int oob_len)
 {
-    return rt_mtd_nand_write(RT_MTD_NAND_DEVICE(dev->driver_context), nand_chunk,  data, data_len, oob, oob_len) ? YAFFS_FAIL : YAFFS_OK;
+    rt_err_t ret = rt_mtd_nand_write(RT_MTD_NAND_DEVICE(dev->driver_context),
+                                     nand_chunk, data, data_len, oob, oob_len);
+    return (ret == RT_MTD_EOK) ? YAFFS_OK : YAFFS_FAIL;
 }
 
 static int read_chunk(struct yaffs_dev *dev, int nand_chunk,
@@ -12,11 +20,11 @@ static int read_chunk(struct yaffs_dev *dev, int nand_chunk,
                       u8 *oob, int oob_len,
                       enum yaffs_ecc_result *ecc_result)
 {
-    int ret = -1;
+    rt_err_t ret;
 
-    if (data == NULL && oob == NULL)
+    if ((data == NULL) && (oob == NULL))
     {
-        goto exit_read_chunk;
+        return YAFFS_FAIL;
     }
 
     ret = rt_mtd_nand_read(RT_MTD_NAND_DEVICE(dev->driver_context),
@@ -24,20 +32,26 @@ static int read_chunk(struct yaffs_dev *dev, int nand_chunk,
 
     if (ret == RT_MTD_EOK)
     {
-        *ecc_result = YAFFS_ECC_RESULT_NO_ERROR;
+        if (ecc_result)
+            *ecc_result = YAFFS_ECC_RESULT_NO_ERROR;
+        return YAFFS_OK;
     }
     else if (ret == -RT_MTD_EECC_CORRECT)
     {
-        *ecc_result = YAFFS_ECC_RESULT_FIXED;
+        if (ecc_result)
+            *ecc_result = YAFFS_ECC_RESULT_FIXED;
+        return YAFFS_OK;
     }
     else if (ret == -RT_MTD_EECC)
     {
-        *ecc_result = YAFFS_ECC_RESULT_UNFIXED;
+        if (ecc_result)
+            *ecc_result = YAFFS_ECC_RESULT_UNFIXED;
+        return YAFFS_FAIL;
     }
 
-exit_read_chunk:
-
-    return ret ? YAFFS_FAIL : YAFFS_OK;
+    if (ecc_result)
+        *ecc_result = YAFFS_ECC_RESULT_UNKNOWN;
+    return YAFFS_FAIL;
 }
 
 static int erase(struct yaffs_dev *dev, int block_no)
@@ -76,26 +90,35 @@ void yaffs_mtd_drv_install(struct yaffs_dev *dev)
     dev->drv.drv_write_chunk_fn  = write_chunk;
 }
 
-RT_WEAK int yaffs_start_up(rt_mtd_nand_t psMtdNandDev, const char *pcMountingPath)
+rt_weak int yaffs_start_up(rt_mtd_nand_t psMtdNandDev, const char *pcMountingPath)
 {
-    rt_device_t psRTDev;
+    struct yaffs_dev *psYaffsDev;
+
     RT_ASSERT(psMtdNandDev);
 
-    struct yaffs_dev *psYaffsDev = (struct yaffs_dev *)rt_malloc(sizeof(struct yaffs_dev));
+    psYaffsDev = (struct yaffs_dev *)rt_malloc(sizeof(struct yaffs_dev));
     if (!psYaffsDev)
     {
         rt_kprintf("Fail to memory allocation.\n");
-        goto exit_yaffs_start_up;
+        return -RT_ENOMEM;
     }
     rt_memset(psYaffsDev, 0, sizeof(struct yaffs_dev));
 
     psYaffsDev->param.name = pcMountingPath;
-    psYaffsDev->param.inband_tags = 1;
+    if (psMtdNandDev->oob_free >= 16)
+    {
+        psYaffsDev->param.inband_tags = 0;
+        psYaffsDev->param.spare_bytes_per_chunk = psMtdNandDev->oob_free;
+    }
+    else
+    {
+        psYaffsDev->param.inband_tags = 1;
+        psYaffsDev->param.spare_bytes_per_chunk = psMtdNandDev->oob_size;
+    }
     psYaffsDev->param.n_caches = 10;
     psYaffsDev->param.start_block = psMtdNandDev->block_start;
-    psYaffsDev->param.end_block   = psMtdNandDev->block_end;;
+    psYaffsDev->param.end_block   = psMtdNandDev->block_end;
     psYaffsDev->param.total_bytes_per_chunk = psMtdNandDev->page_size;
-    psYaffsDev->param.spare_bytes_per_chunk = psMtdNandDev->oob_size;
     psYaffsDev->param.use_nand_ecc = 1;
     psYaffsDev->param.is_yaffs2 = 1;
     psYaffsDev->param.refresh_period = 1000;
@@ -111,9 +134,6 @@ RT_WEAK int yaffs_start_up(rt_mtd_nand_t psMtdNandDev, const char *pcMountingPat
     yaffs_mtd_drv_install(psYaffsDev);
     yaffs_add_device(psYaffsDev);
 
-exit_yaffs_start_up:
-
     psMtdNandDev->priv = (void *)psYaffsDev;
     return 0;
 }
-

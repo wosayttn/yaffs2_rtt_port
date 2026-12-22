@@ -6,16 +6,43 @@
 #include "yaffs/direct/yaffsfs.h"
 #include "yaffs/direct/yaffs_flashif.h"
 
-static int dfs_yfile_open(struct dfs_fd *file)
+#if (RT_VER_NUM >= 0x50000)
+typedef struct dfs_file yaffs_dfs_fd_t;
+typedef ssize_t yaffs_rw_ret_t;
+typedef off_t yaffs_off_t;
+#define YAFFS_FILE_FS(f)       ((f)->vnode->fs)
+#define YAFFS_FILE_PATH(f)     ((f)->vnode->path)
+#define YAFFS_FILE_SIZE(f)     ((f)->vnode->size)
+#else
+typedef struct dfs_fd yaffs_dfs_fd_t;
+typedef int yaffs_rw_ret_t;
+typedef rt_off_t yaffs_off_t;
+#define YAFFS_FILE_FS(f)       ((struct dfs_filesystem *)((f)->data))
+#define YAFFS_FILE_PATH(f)     ((f)->path)
+#define YAFFS_FILE_SIZE(f)     ((f)->size)
+#endif
+
+static const char *yaffs_rel_path(const char *path)
+{
+    while (*path == '/')
+    {
+        path++;
+    }
+    return (*path == '\0') ? "." : path;
+}
+
+static int dfs_yfile_open(yaffs_dfs_fd_t *file)
 {
     struct dfs_filesystem *fs;
     struct yaffs_obj *obj;
+    const char *rel_path;
     int fd;
     int oflag;
     int result;
 
-    fs = (struct dfs_filesystem *)file->data;
+    fs = YAFFS_FILE_FS(file);
     obj = (struct yaffs_obj *)fs->data;
+    rel_path = yaffs_rel_path(YAFFS_FILE_PATH(file));
 
     oflag = file->flags;
     if (oflag & O_DIRECTORY)
@@ -23,106 +50,105 @@ static int dfs_yfile_open(struct dfs_fd *file)
         yaffs_DIR *dir;
         if (oflag & O_CREAT)
         {
-            result = yaffs_mkdir_reldir(obj, file->path, 0x777);
+            result = yaffs_mkdir_reldir(obj, rel_path, 0x777);
             if (result < 0)
                 return yaffsfs_GetLastError();
         }
         /* open dir */
-        dir = yaffs_opendir_reldir(obj, file->path);
+        dir = yaffs_opendir_reldir(obj, rel_path);
         if (dir == RT_NULL)
             return yaffsfs_GetLastError();
-        /* save this pointer,will used by dfs_yaffs_getdents*/
+        /* save this pointer, will be used by dfs_yfile_getdents */
         file->data = dir;
         return 0;
     }
 
     /* regular file operations */
-    fd = yaffs_open_reldir(obj, file->path, oflag, S_IREAD | S_IWRITE);
+    fd = yaffs_open_reldir(obj, rel_path, oflag, S_IREAD | S_IWRITE);
     if (fd < 0)
         return yaffsfs_GetLastError();
 
-    file->data = (void *)fd;
+    file->data = (void *)(rt_base_t)(fd + 1);
     file->pos = yaffs_lseek(fd, 0, SEEK_CUR);
-    file->size = yaffs_lseek(fd, 0, SEEK_END);
+    YAFFS_FILE_SIZE(file) = yaffs_lseek(fd, 0, SEEK_END);
     yaffs_lseek(fd, file->pos, SEEK_SET);
 
     if (oflag & O_APPEND)
     {
-        file->pos = file->size;
-        file->size = yaffs_lseek(fd, 0, SEEK_END);
+        file->pos = YAFFS_FILE_SIZE(file);
+        YAFFS_FILE_SIZE(file) = yaffs_lseek(fd, 0, SEEK_END);
     }
 
     return 0;
 }
 
-static int dfs_yfile_close(struct dfs_fd *file)
+static int dfs_yfile_close(yaffs_dfs_fd_t *file)
 {
     int oflag;
     int fd;
 
     oflag = file->flags;
-    if (oflag & O_DIRECTORY) /* operations about dir */
+    if (oflag & O_DIRECTORY)
     {
         if (yaffs_closedir((yaffs_DIR *)(file->data)) < 0)
             return yaffsfs_GetLastError();
         return 0;
     }
 
-    /* regular file operations */
-    fd = (int)(file->data);
-
+    fd = (int)((rt_base_t)file->data) - 1;
     if (yaffs_close(fd) == 0)
         return 0;
 
-    /* release memory */
     return yaffsfs_GetLastError();
 }
 
-static int dfs_yfile_ioctl(struct dfs_fd *file, int cmd, void *args)
+static int dfs_yfile_ioctl(yaffs_dfs_fd_t *file, int cmd, void *args)
 {
+    RT_UNUSED(file);
+    RT_UNUSED(cmd);
+    RT_UNUSED(args);
     return -ENOSYS;
 }
 
-static int dfs_yfile_read(struct dfs_fd *file, void *buf, size_t len)
+static yaffs_rw_ret_t dfs_yfile_read(yaffs_dfs_fd_t *file, void *buf, size_t len)
 {
     int fd;
     int char_read;
 
-    fd = (int)(file->data);
+    fd = (int)((rt_base_t)file->data) - 1;
+    yaffs_lseek(fd, file->pos, SEEK_SET);
     char_read = yaffs_read(fd, buf, len);
     if (char_read < 0)
         return yaffsfs_GetLastError();
 
-    /* update position */
     file->pos = yaffs_lseek(fd, 0, SEEK_CUR);
-
     return char_read;
 }
 
-static int dfs_yfile_write(struct dfs_fd *file, const void *buf, size_t len)
+static yaffs_rw_ret_t dfs_yfile_write(yaffs_dfs_fd_t *file, const void *buf, size_t len)
 {
     int fd;
     int char_write;
 
-    fd = (int)(file->data);
-
+    fd = (int)((rt_base_t)file->data) - 1;
+    yaffs_lseek(fd, file->pos, SEEK_SET);
     char_write = yaffs_write(fd, buf, len);
     if (char_write < 0)
         return yaffsfs_GetLastError();
 
-    /* update position */
     file->pos = yaffs_lseek(fd, 0, SEEK_CUR);
+    if ((size_t)file->pos > (size_t)YAFFS_FILE_SIZE(file))
+        YAFFS_FILE_SIZE(file) = file->pos;
 
     return char_write;
 }
 
-static int dfs_yfile_flush(struct dfs_fd *file)
+static int dfs_yfile_flush(yaffs_dfs_fd_t *file)
 {
     int fd;
     int result;
 
-    fd = (int)(file->data);
-
+    fd = (int)((rt_base_t)file->data) - 1;
     result = yaffs_flush(fd);
     if (result < 0)
         return yaffsfs_GetLastError();
@@ -130,22 +156,21 @@ static int dfs_yfile_flush(struct dfs_fd *file)
     return 0;
 }
 
-static int dfs_yfile_lseek(struct dfs_fd *file, rt_off_t offset)
+static yaffs_off_t dfs_yfile_lseek(yaffs_dfs_fd_t *file, yaffs_off_t offset)
 {
     int fd;
-    int result;
+    yaffs_off_t result;
 
-    fd = (int)(file->data);
-
-    /* set offset as current offset */
+    fd = (int)((rt_base_t)file->data) - 1;
     result = yaffs_lseek(fd, offset, SEEK_SET);
     if (result < 0)
         return yaffsfs_GetLastError();
 
+    file->pos = result;
     return result;
 }
 
-static int dfs_yfile_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t count)
+static int dfs_yfile_getdents(yaffs_dfs_fd_t *file, struct dirent *dirp, uint32_t count)
 {
     rt_uint32_t index;
     struct dirent *d;
@@ -155,13 +180,11 @@ static int dfs_yfile_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t
     dir = (yaffs_DIR *)(file->data);
     RT_ASSERT(dir != RT_NULL);
 
-    /* make integer count, usually count is 1 */
     count = (count / sizeof(struct dirent)) * sizeof(struct dirent);
     if (count == 0)
         return -EINVAL;
 
     index = 0;
-    /* usually, the while loop should only be looped only once! */
     while (1)
     {
         d = dirp + index;
@@ -172,31 +195,38 @@ static int dfs_yfile_getdents(struct dfs_fd *file, struct dirent *dirp, uint32_t
             if (yaffsfs_GetLastError() == EBADF)
                 return -EBADF;
 
-            return -1; /* a general error */
+            break;
         }
 
-        /* write the rest feilds of struct dirent* dirp  */
-        d->d_namlen = rt_strlen(yaffs_d->d_name);
+        d->d_type = (yaffs_d->d_type == DT_DIR) ? DT_DIR : DT_REG;
+        d->d_namlen = (rt_uint8_t)rt_strlen(yaffs_d->d_name);
         d->d_reclen = (rt_uint16_t)sizeof(struct dirent);
-        rt_strncpy(d->d_name, yaffs_d->d_name, rt_strlen(yaffs_d->d_name) + 1);
+        rt_strncpy(d->d_name, yaffs_d->d_name, sizeof(d->d_name) - 1);
+        d->d_name[sizeof(d->d_name) - 1] = '\0';
 
         index++;
         if (index * sizeof(struct dirent) >= count)
             break;
     }
 
-    if (index == 0)
-        return yaffsfs_GetLastError();
-
     return index * sizeof(struct dirent);
 }
 
-
 static int dfs_yaffs_mount(struct dfs_filesystem *fs, unsigned long rwflag, const void *data)
 {
+    struct yaffs_dev *dev;
+
+    RT_UNUSED(rwflag);
+    RT_UNUSED(data);
+
     if (yaffs_mount(fs->path) < 0)
         return yaffsfs_GetLastError();
 
+    dev = (struct yaffs_dev *)yaffs_getdev(fs->path);
+    if (dev == RT_NULL)
+        return -ENODEV;
+
+    fs->data = yaffs_root(dev);
     return 0;
 }
 
@@ -205,38 +235,50 @@ static int dfs_yaffs_unmount(struct dfs_filesystem *fs)
     if (yaffs_unmount(fs->path) < 0)
         return yaffsfs_GetLastError();
 
+    fs->data = RT_NULL;
     return 0;
 }
 
+#if (RT_VER_NUM >= 0x50000)
+static int dfs_yaffs_mkfs(rt_device_t dev_id, const char *fs_name)
+#else
 static int dfs_yaffs_mkfs(rt_device_t dev_id)
+#endif
 {
-    extern int yaffs_format_reldev(struct yaffs_dev * dev,
+    extern int yaffs_format_reldev(struct yaffs_dev *dev,
                                    int unmount_flag,
                                    int force_unmount_flag,
                                    int remount_flag);
-
     rt_mtd_nand_t mtd;
 
+#if (RT_VER_NUM >= 0x50000)
+    RT_UNUSED(fs_name);
+#endif
     mtd = (rt_mtd_nand_t)dev_id;
     RT_ASSERT(mtd);
 
     if (!mtd->priv)
-        return -1;
+        return -EINVAL;
 
-    return yaffs_format_reldev((struct yaffs_dev *)mtd->priv, 1, 1, 1);
+    return (yaffs_format_reldev((struct yaffs_dev *)mtd->priv, 1, 1, 1) == 0) ? 0 : -EIO;
 }
 
 static int dfs_yaffs_statfs(struct dfs_filesystem *fs, struct statfs *buf)
 {
     rt_mtd_nand_t mtd;
+    struct yaffs_dev *dev;
 
     RT_ASSERT(fs);
     mtd = (rt_mtd_nand_t)fs->dev_id;
     RT_ASSERT(mtd);
 
+    dev = (struct yaffs_dev *)yaffs_getdev(fs->path);
+    if (dev == RT_NULL)
+        return -EINVAL;
+
     buf->f_bsize = mtd->page_size;
-    buf->f_blocks = mtd->block_end - mtd->block_start;
-    buf->f_bfree = yaffs_freespace_reldev(yaffs_getdev(fs->path)) / mtd->page_size;
+    buf->f_blocks = (mtd->block_end - mtd->block_start + 1) * mtd->pages_per_block;
+    buf->f_bfree = yaffs_freespace_reldev(dev) / mtd->page_size;
 
     return 0;
 }
@@ -245,9 +287,9 @@ static int dfs_yaffs_unlink(struct dfs_filesystem *fs, const char *path)
 {
     int result;
     struct yaffs_stat s;
+    const char *rel_path = yaffs_rel_path(path);
 
-    /* judge file type, dir is to be delete by yaffs_rmdir, others by yaffs_unlink */
-    if (yaffs_lstat_reldir(fs->data, path, &s) < 0)
+    if (yaffs_lstat_reldir((struct yaffs_obj *)fs->data, rel_path, &s) < 0)
     {
         return yaffsfs_GetLastError();
     }
@@ -255,13 +297,12 @@ static int dfs_yaffs_unlink(struct dfs_filesystem *fs, const char *path)
     switch (s.st_mode & S_IFMT)
     {
     case S_IFREG:
-        result = yaffs_unlink_reldir(fs->data, path);
+        result = yaffs_unlink_reldir((struct yaffs_obj *)fs->data, rel_path);
         break;
     case S_IFDIR:
-        result = yaffs_rmdir_reldir(fs->data, path);
+        result = yaffs_rmdir_reldir((struct yaffs_obj *)fs->data, rel_path);
         break;
     default:
-        /* unknown file type */
         return -1;
     }
     if (result < 0)
@@ -274,12 +315,12 @@ static int dfs_yaffs_stat(struct dfs_filesystem *fs, const char *path, struct st
 {
     int result;
     struct yaffs_stat s;
+    const char *rel_path = yaffs_rel_path(path);
 
-    result = yaffs_stat_reldir(fs->data, path, &s);
+    result = yaffs_stat_reldir((struct yaffs_obj *)fs->data, rel_path, &s);
     if (result < 0)
         return yaffsfs_GetLastError();
 
-    /* convert to dfs stat structure */
     st->st_dev = 0;
     st->st_mode = s.st_mode;
     st->st_size = s.st_size;
@@ -292,7 +333,9 @@ static int dfs_yaffs_rename(struct dfs_filesystem *fs, const char *oldpath, cons
 {
     int result;
 
-    result = yaffs_rename_reldir(fs->data, oldpath, newpath);
+    result = yaffs_rename_reldir((struct yaffs_obj *)fs->data,
+                                 yaffs_rel_path(oldpath),
+                                 yaffs_rel_path(newpath));
 
     if (result < 0)
         return yaffsfs_GetLastError();
@@ -316,7 +359,7 @@ static const struct dfs_file_ops _fops =
 static const struct dfs_filesystem_ops dfs_yaffs_ops =
 {
     "yaffs",
-    DFS_FS_FLAG_FULLPATH,
+    DFS_FS_FLAG_DEFAULT,
     &_fops,
 
     dfs_yaffs_mount,
@@ -331,8 +374,6 @@ static const struct dfs_filesystem_ops dfs_yaffs_ops =
 
 int dfs_yaffs_init(void)
 {
-    /* Register yaffs file system */
-
     yaffsfs_OSInitialisation();
     return dfs_register(&dfs_yaffs_ops);
 }
